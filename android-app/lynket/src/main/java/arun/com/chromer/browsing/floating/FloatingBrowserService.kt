@@ -602,9 +602,10 @@ class FloatingBrowserService : Service() {
 
       isChatGptUrl(url) -> {
         Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
-        val headers = HashMap(chatGptAuthHeaders)
+        val capturedHeaders = HashMap(chatGptAuthHeaders)
         downloadExecutor.execute {
           try {
+            val headers = ensureChatGptAuthHeaders(capturedHeaders)
             downloadChatGptFile(url, fileName, mimeType, headers)
             mainExecutor.execute {
               Toast.makeText(this, "Saved to Downloads", Toast.LENGTH_SHORT).show()
@@ -644,6 +645,74 @@ class FloatingBrowserService : Service() {
     val name: String?,
     val mime: String?
   )
+
+  private fun ensureChatGptAuthHeaders(
+    seed: Map<String, String>
+  ): Map<String, String> {
+    val headers = HashMap(seed)
+    val hasAuthorization = headers.keys.any { it.equals("authorization", ignoreCase = true) }
+    if (hasAuthorization) return headers
+
+    try {
+      val connection = (URL("https://chatgpt.com/api/auth/session").openConnection()
+        as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = true
+        connectTimeout = 15000
+        readTimeout = 30000
+        useCaches = false
+        setRequestProperty("Accept", "application/json")
+        setRequestProperty(
+          "User-Agent",
+          android.webkit.WebSettings.getDefaultUserAgent(this@FloatingBrowserService)
+        )
+        CookieManager.getInstance().getCookie("https://chatgpt.com")?.let { cookie ->
+          if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie)
+        }
+      }
+      try {
+        if (connection.responseCode in 200..299) {
+          val body = connection.inputStream.bufferedReader().use { it.readText() }
+          val session = org.json.JSONObject(body)
+          val token = session.optString("accessToken", session.optString("access_token", ""))
+          if (token.isNotBlank()) {
+            headers["Authorization"] = "Bearer $token"
+            extractChatGptAccountId(token)?.let { accountId ->
+              headers["chatgpt-account-id"] = accountId
+            }
+            chatGptAuthHeaders.putAll(headers)
+          }
+        }
+      } finally {
+        connection.disconnect()
+      }
+    } catch (error: Exception) {
+      Timber.w(error, "Unable to hydrate ChatGPT auth from session")
+    }
+
+    return headers
+  }
+
+  private fun extractChatGptAccountId(token: String): String? {
+    return try {
+      val parts = token.split('.')
+      if (parts.size < 2) return null
+      val decoded = String(
+        Base64.decode(
+          parts[1],
+          Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        ),
+        Charsets.UTF_8
+      )
+      val payload = org.json.JSONObject(decoded)
+      val auth = payload.optJSONObject("https://api.openai.com/auth") ?: return null
+      val plan = auth.optString("chatgpt_plan_type", "")
+      if (plan != "team" && plan != "enterprise" && plan != "business") return null
+      auth.optString("chatgpt_account_id", "").takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+      null
+    }
+  }
 
   private fun downloadChatGptFile(
     initialUrl: String,
@@ -882,6 +951,10 @@ class FloatingBrowserService : Service() {
       readTimeout = 60000
       useCaches = false
       setRequestProperty("Accept", "*/*")
+      setRequestProperty(
+        "User-Agent",
+        android.webkit.WebSettings.getDefaultUserAgent(this@FloatingBrowserService)
+      )
       if (sendAuth) {
         headers.forEach { (name, headerValue) ->
           setRequestProperty(name, headerValue)
@@ -923,7 +996,12 @@ class FloatingBrowserService : Service() {
       readTimeout = 120000
       useCaches = false
       setRequestProperty("Accept", "*/*")
+      setRequestProperty(
+        "User-Agent",
+        android.webkit.WebSettings.getDefaultUserAgent(this@FloatingBrowserService)
+      )
       if (internal && allowAuth) {
+        setRequestProperty("Referer", "https://chatgpt.com/")
         authHeaders.forEach { (name, headerValue) ->
           setRequestProperty(name, headerValue)
         }
