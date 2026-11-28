@@ -494,7 +494,10 @@ class FloatingBrowserService : Service() {
 
         override fun onPageFinished(view: WebView?, url: String?) {
           super.onPageFinished(view, url)
-          view?.let { applyConfiguredZoom(it, injectCss = true) }
+          view?.let {
+            applyConfiguredZoom(it, injectCss = true)
+            installBlobDownloadInterceptor(it)
+          }
           url?.let { finished ->
             windows.values.firstOrNull { it.webView === view }?.currentUrl = finished
           }
@@ -558,6 +561,123 @@ class FloatingBrowserService : Service() {
         handleDownload(this, downloadUrl, userAgent, contentDisposition, mimeType)
       }
     }
+  }
+
+  private fun installBlobDownloadInterceptor(webView: WebView) {
+    webView.evaluateJavascript(
+      """
+      (function() {
+        if (window.__lynketBlobDownloadInstalled) return true;
+        window.__lynketBlobDownloadInstalled = true;
+
+        const blobStore = new Map();
+        const originalCreateObjectURL = URL.createObjectURL.bind(URL);
+        const originalRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+
+        URL.createObjectURL = function(value) {
+          const url = originalCreateObjectURL(value);
+          try {
+            if (value instanceof Blob) blobStore.set(url, value);
+          } catch (_) {}
+          return url;
+        };
+
+        URL.revokeObjectURL = function(url) {
+          try { originalRevokeObjectURL(url); } finally {
+            // Keep only the Blob object briefly. ChatGPT commonly revokes its object URL
+            // immediately after anchor.click(); retaining the Blob avoids the native
+            // DownloadListener race while still releasing memory shortly afterwards.
+            setTimeout(function() { blobStore.delete(String(url)); }, 60000);
+          }
+        };
+
+        function safeName(anchor) {
+          const direct = (anchor && anchor.getAttribute('download')) || '';
+          if (direct && direct.trim()) return direct.trim();
+          const label = (anchor && (
+            anchor.getAttribute('aria-label') ||
+            anchor.getAttribute('title')
+          )) || '';
+          return label.trim() || 'download';
+        }
+
+        async function streamBlob(url, filename) {
+          const id = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+          try {
+            let blob = blobStore.get(url);
+            if (!blob) {
+              const response = await fetch(url);
+              blob = await response.blob();
+            }
+            if (!blob || (!blob.size && !String(url).startsWith('data:'))) {
+              throw new Error('empty-blob');
+            }
+
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            const chunkSize = 65536;
+            LynketDownloadBridge.begin(
+              id,
+              filename || 'download',
+              blob.type || 'application/octet-stream'
+            );
+            for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+              const part = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
+              let binary = '';
+              for (let i = 0; i < part.length; i += 0x4000) {
+                binary += String.fromCharCode.apply(
+                  null,
+                  part.subarray(i, Math.min(i + 0x4000, part.length))
+                );
+              }
+              LynketDownloadBridge.chunk(id, btoa(binary));
+            }
+            LynketDownloadBridge.finish(id);
+            blobStore.delete(url);
+          } catch (error) {
+            LynketDownloadBridge.fail(
+              id,
+              'preclick-blob: ' + String(error),
+              '',
+              '',
+              '',
+              'application/octet-stream'
+            );
+          }
+        }
+
+        function maybeHandle(anchor, event) {
+          if (!anchor) return false;
+          const raw = anchor.getAttribute('href') || anchor.href || '';
+          if (!(raw.startsWith('blob:') || raw.startsWith('data:'))) return false;
+
+          if (event) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+          streamBlob(raw, safeName(anchor));
+          return true;
+        }
+
+        // User clicks: capture before ChatGPT can revoke the object URL.
+        document.addEventListener('click', function(event) {
+          const target = event.target;
+          const anchor = target && target.closest ? target.closest('a') : null;
+          maybeHandle(anchor, event);
+        }, true);
+
+        // Programmatic downloads: ChatGPT often creates a hidden <a>, calls click(),
+        // then immediately URL.revokeObjectURL(). Intercept before that happens.
+        const originalAnchorClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function() {
+          if (maybeHandle(this, null)) return;
+          return originalAnchorClick.call(this);
+        };
+
+        return true;
+      })();
+      """.trimIndent(),
+      null
+    )
   }
 
   private fun captureChatGptRequestHeaders(request: WebResourceRequest) {
@@ -1231,7 +1351,16 @@ class FloatingBrowserService : Service() {
         ) {
           enqueueHttpDownload(originalUrl, userAgent, contentDisposition, mimeType)
         } else {
-          Toast.makeText(this@FloatingBrowserService, "Download failed", Toast.LENGTH_SHORT).show()
+          val detail = message
+            ?.replace('\n', ' ')
+            ?.take(120)
+            ?.takeIf { it.isNotBlank() }
+            ?: "blob-bridge"
+          Toast.makeText(
+            this@FloatingBrowserService,
+            "Download failed ($detail)",
+            Toast.LENGTH_LONG
+          ).show()
         }
       }
     }
