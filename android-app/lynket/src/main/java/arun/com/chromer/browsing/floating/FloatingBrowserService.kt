@@ -10,7 +10,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.app.DownloadManager
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.ContentValues
@@ -34,7 +33,6 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
-import android.webkit.WebView.WebViewTransport
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -53,6 +51,7 @@ import arun.com.chromer.settings.Preferences
 import timber.log.Timber
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -71,6 +70,7 @@ class FloatingBrowserService : Service() {
     private const val BUBBLE_SIZE_DP = 64
     private val nextWindowId = AtomicLong(1L)
     private val nextFileChooserId = AtomicLong(1L)
+    private val nextDownloadId = AtomicLong(1L)
     private val fileChooserCallbacks = ConcurrentHashMap<Long, ValueCallback<Array<Uri>>>()
     @Volatile private var activeService: FloatingBrowserService? = null
 
@@ -104,7 +104,12 @@ class FloatingBrowserService : Service() {
     Preferences.get(this).getDefaultSharedPreferences()
   }
   private data class OverlayPickerState(val flags: Int, val alpha: Float)
+  private data class DownloadSink(
+    val output: OutputStream,
+    val mediaStoreUri: Uri?
+  )
   private val pickerOverlayStates = LinkedHashMap<Long, OverlayPickerState>()
+  private val downloadSinks = ConcurrentHashMap<Long, DownloadSink>()
 
   private val preferenceListener =
     SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -157,6 +162,13 @@ class FloatingBrowserService : Service() {
     defaultPreferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
     windows.values.toList().forEach { destroyWindow(it, stopWhenEmpty = false) }
     windows.clear()
+    downloadSinks.entries.toList().forEach { (id, sink) ->
+      try { sink.output.close() } catch (_: Exception) {}
+      sink.mediaStoreUri?.let { uri ->
+        try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+      }
+      downloadSinks.remove(id)
+    }
     super.onDestroy()
   }
 
@@ -502,19 +514,19 @@ class FloatingBrowserService : Service() {
           val requestId = nextFileChooserId.getAndIncrement()
           fileChooserCallbacks.put(requestId, filePathCallback)?.onReceiveValue(null)
 
-          val chooserIntent = try {
-            fileChooserParams.createIntent()
-          } catch (error: Exception) {
-            Timber.e(error, "Unable to create file chooser intent")
-            fileChooserCallbacks.remove(requestId)?.onReceiveValue(null)
-            return true
-          }
-
           return try {
+            val acceptTypes = fileChooserParams.acceptTypes
+              ?.filter { it.isNotBlank() }
+              ?.toTypedArray()
+              ?: emptyArray()
             startActivity(
               Intent(this@FloatingBrowserService, FloatingFileChooserActivity::class.java)
                 .putExtra(FloatingFileChooserActivity.EXTRA_REQUEST_ID, requestId)
-                .putExtra(FloatingFileChooserActivity.EXTRA_CHOOSER_INTENT, chooserIntent)
+                .putExtra(FloatingFileChooserActivity.EXTRA_ACCEPT_TYPES, acceptTypes)
+                .putExtra(
+                  FloatingFileChooserActivity.EXTRA_ALLOW_MULTIPLE,
+                  fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                )
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
             true
@@ -541,51 +553,61 @@ class FloatingBrowserService : Service() {
     mimeType: String?
   ) {
     if (url.isNullOrBlank()) return
+    val downloadId = nextDownloadId.getAndIncrement()
     val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+      .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+      .ifBlank { "download" }
+    val jsUrl = org.json.JSONObject.quote(url)
+    val jsName = org.json.JSONObject.quote(fileName)
+    val jsMime = org.json.JSONObject.quote(mimeType ?: "application/octet-stream")
 
-    when {
-      url.startsWith("http://") || url.startsWith("https://") ->
-        enqueueHttpDownload(url, userAgent, contentDisposition, mimeType)
-
-      url.startsWith("blob:") -> {
-        val jsUrl = org.json.JSONObject.quote(url)
-        val jsName = org.json.JSONObject.quote(fileName)
-        val jsMime = org.json.JSONObject.quote(mimeType ?: "application/octet-stream")
-        webView.evaluateJavascript(
-          """
-          (async function() {
-            try {
-              const response = await fetch($jsUrl);
-              const blob = await response.blob();
-              const reader = new FileReader();
-              reader.onloadend = function() {
-                LynketDownloadBridge.saveDataUrl(
-                  String(reader.result),
-                  $jsName,
-                  blob.type || $jsMime
-                );
-              };
-              reader.onerror = function() {
-                LynketDownloadBridge.reportError("blob-read-failed");
-              };
-              reader.readAsDataURL(blob);
-            } catch (e) {
-              LynketDownloadBridge.reportError(String(e));
+    // Run the fetch inside the live page's renderer. This preserves the same authenticated
+    // browser context that created the download (cookies/session/CORS/blob URL ownership).
+    // Data crosses the JS bridge in bounded chunks so large ChatGPT files do not hit a single
+    // Binder/bridge payload limit.
+    webView.evaluateJavascript(
+      """
+      (async function() {
+        const id = $downloadId;
+        try {
+          const response = await fetch($jsUrl, { credentials: 'include' });
+          if (!response.ok && !String($jsUrl).startsWith('blob:') && !String($jsUrl).startsWith('data:')) {
+            throw new Error('HTTP ' + response.status);
+          }
+          const blob = await response.blob();
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          const chunkSize = 131072;
+          LynketDownloadBridge.begin(id, $jsName, blob.type || $jsMime);
+          for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+            const part = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
+            let binary = '';
+            for (let i = 0; i < part.length; i += 0x8000) {
+              binary += String.fromCharCode.apply(
+                null,
+                part.subarray(i, Math.min(i + 0x8000, part.length))
+              );
             }
-          })();
-          """.trimIndent(),
-          null
-        )
-      }
-
-      url.startsWith("data:") ->
-        FloatingDownloadBridge().saveDataUrl(url, fileName, mimeType ?: "application/octet-stream")
-
-      else -> {
-        Timber.w("Unsupported floating download URL: %s", url)
-        Toast.makeText(this, "Unsupported download type", Toast.LENGTH_SHORT).show()
-      }
-    }
+            LynketDownloadBridge.chunk(id, btoa(binary));
+          }
+          LynketDownloadBridge.finish(id);
+        } catch (e) {
+          LynketDownloadBridge.fail(
+            id,
+            String(e),
+            $jsUrl,
+            "USER_AGENT_PLACEHOLDER",
+            "CONTENT_DISPOSITION_PLACEHOLDER",
+            $jsMime
+          );
+        }
+      })();
+      """.trimIndent()
+        .replace("USER_AGENT_PLACEHOLDER", "___UA___")
+        .replace("CONTENT_DISPOSITION_PLACEHOLDER", "___CD___")
+        .replace("___UA___", org.json.JSONObject.quote(userAgent ?: ""))
+        .replace("___CD___", org.json.JSONObject.quote(contentDisposition ?: "")),
+      null
+    )
   }
 
   private fun enqueueHttpDownload(
@@ -599,58 +621,75 @@ class FloatingBrowserService : Service() {
       val request = DownloadManager.Request(Uri.parse(url)).apply {
         setTitle(fileName)
         setDescription("Downloading from Lynket Float")
-        setNotificationVisibility(
-          DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-        )
+        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
         if (!mimeType.isNullOrBlank()) setMimeType(mimeType)
         if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
         CookieManager.getInstance().getCookie(url)?.let { cookie ->
           if (cookie.isNotBlank()) addRequestHeader("Cookie", cookie)
         }
-        webOrigin(url)?.let { addRequestHeader("Referer", it) }
         setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
       }
       val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
       manager.enqueue(request)
       Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
     } catch (error: Exception) {
-      Timber.e(error, "Floating browser HTTP download failed")
+      Timber.e(error, "Floating browser HTTP fallback download failed")
       Toast.makeText(this, "Download failed", Toast.LENGTH_SHORT).show()
     }
   }
 
-  private fun webOrigin(url: String): String? = try {
-    val uri = Uri.parse(url)
-    if (uri.scheme != null && uri.host != null) {
-      uri.scheme + "://" + uri.host + "/"
-    } else null
-  } catch (_: Exception) {
-    null
-  }
-
   private inner class FloatingDownloadBridge {
     @JavascriptInterface
-    fun saveDataUrl(dataUrl: String?, fileName: String?, mimeType: String?) {
-      if (dataUrl.isNullOrBlank()) return
+    fun begin(downloadId: Long, fileName: String?, mimeType: String?) {
       try {
-        val comma = dataUrl.indexOf(',')
-        if (comma <= 0) throw IllegalArgumentException("Invalid data URL")
-        val header = dataUrl.substring(0, comma)
-        val payload = dataUrl.substring(comma + 1)
-        val bytes = if (header.contains(";base64")) {
-          Base64.decode(payload, Base64.DEFAULT)
-        } else {
-          Uri.decode(payload).toByteArray(Charsets.UTF_8)
+        downloadSinks.remove(downloadId)?.let { stale ->
+          try { stale.output.close() } catch (_: Exception) {}
+          stale.mediaStoreUri?.let { contentResolver.delete(it, null, null) }
         }
-
         val safeName = (fileName ?: "download")
-          .replace(Regex("[\\/:*?\"<>|]"), "_")
+          .replace(Regex("[\\\\/:*?\"<>|]"), "_")
           .ifBlank { "download" }
-        val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
-          ?: header.substringAfter("data:", "application/octet-stream").substringBefore(";")
-        saveBytesToDownloads(safeName, resolvedMime, bytes)
+        val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        downloadSinks[downloadId] = openDownloadSink(safeName, resolvedMime)
       } catch (error: Exception) {
-        Timber.e(error, "Floating browser blob/data download failed")
+        Timber.e(error, "Unable to begin floating download")
+      }
+    }
+
+    @JavascriptInterface
+    fun chunk(downloadId: Long, base64Chunk: String?) {
+      if (base64Chunk.isNullOrEmpty()) return
+      val sink = downloadSinks[downloadId] ?: return
+      try {
+        sink.output.write(Base64.decode(base64Chunk, Base64.DEFAULT))
+      } catch (error: Exception) {
+        Timber.e(error, "Unable to write floating download chunk")
+        abortDownload(downloadId)
+      }
+    }
+
+    @JavascriptInterface
+    fun finish(downloadId: Long) {
+      val sink = downloadSinks.remove(downloadId) ?: return
+      try {
+        sink.output.flush()
+        sink.output.close()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          sink.mediaStoreUri?.let { uri ->
+            val values = ContentValues().apply {
+              put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, values, null, null)
+          }
+        }
+        mainExecutor.execute {
+          Toast.makeText(this@FloatingBrowserService, "Saved to Downloads", Toast.LENGTH_SHORT).show()
+        }
+      } catch (error: Exception) {
+        Timber.e(error, "Unable to finish floating download")
+        sink.mediaStoreUri?.let { uri ->
+          try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+        }
         mainExecutor.execute {
           Toast.makeText(this@FloatingBrowserService, "Download failed", Toast.LENGTH_SHORT).show()
         }
@@ -658,31 +697,42 @@ class FloatingBrowserService : Service() {
     }
 
     @JavascriptInterface
-    fun reportError(message: String?) {
-      Timber.e("Floating browser blob download JS error: %s", message)
+    fun fail(
+      downloadId: Long,
+      message: String?,
+      originalUrl: String?,
+      userAgent: String?,
+      contentDisposition: String?,
+      mimeType: String?
+    ) {
+      abortDownload(downloadId)
+      Timber.w("Renderer download failed: %s", message)
       mainExecutor.execute {
-        Toast.makeText(this@FloatingBrowserService, "Download failed", Toast.LENGTH_SHORT).show()
+        if (!originalUrl.isNullOrBlank() &&
+          (originalUrl.startsWith("http://") || originalUrl.startsWith("https://"))
+        ) {
+          enqueueHttpDownload(originalUrl, userAgent, contentDisposition, mimeType)
+        } else {
+          Toast.makeText(this@FloatingBrowserService, "Download failed", Toast.LENGTH_SHORT).show()
+        }
       }
     }
   }
 
-  private fun saveBytesToDownloads(fileName: String, mimeType: String, bytes: ByteArray) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+  private fun openDownloadSink(fileName: String, mimeType: String): DownloadSink {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
         put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
         put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
         put(MediaStore.MediaColumns.IS_PENDING, 1)
       }
-      val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-      val uri = contentResolver.insert(collection, values)
-        ?: throw IllegalStateException("Unable to create download entry")
+      val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: throw IllegalStateException("Unable to create Downloads entry")
       try {
-        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-          ?: throw IllegalStateException("Unable to open download output")
-        values.clear()
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-        contentResolver.update(uri, values, null, null)
+        val output = contentResolver.openOutputStream(uri)
+          ?: throw IllegalStateException("Unable to open Downloads output")
+        DownloadSink(output, uri)
       } catch (error: Exception) {
         contentResolver.delete(uri, null, null)
         throw error
@@ -691,10 +741,15 @@ class FloatingBrowserService : Service() {
       @Suppress("DEPRECATION")
       val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
       if (!downloads.exists()) downloads.mkdirs()
-      FileOutputStream(File(downloads, fileName)).use { it.write(bytes) }
+      DownloadSink(FileOutputStream(File(downloads, fileName)), null)
     }
-    mainExecutor.execute {
-      Toast.makeText(this, "Saved to Downloads", Toast.LENGTH_SHORT).show()
+  }
+
+  private fun abortDownload(downloadId: Long) {
+    val sink = downloadSinks.remove(downloadId) ?: return
+    try { sink.output.close() } catch (_: Exception) {}
+    sink.mediaStoreUri?.let { uri ->
+      try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
     }
   }
 
