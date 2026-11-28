@@ -648,16 +648,187 @@ class FloatingBrowserService : Service() {
           });
         }
 
-        async function resolveFile(url, depth, usedLegacy) {
-          if (depth > 6) throw new Error('Too many download redirects');
+        function parseConversationContext(url) {
+          try {
+            const u = new URL(url, location.href);
+            const m = u.pathname.match(/^\/backend-api\/conversation\/([^/]+)\/interpreter\/download$/);
+            if (!m) return null;
+            return {
+              conversationId: decodeURIComponent(m[1]),
+              messageId: u.searchParams.get('message_id') || '',
+              sandboxPath: u.searchParams.get('sandbox_path') || ''
+            };
+          } catch (_) {
+            return null;
+          }
+        }
+
+        function normalizeFileId(value) {
+          if (typeof value !== 'string') return null;
+          let v = value.trim();
+          v = v.replace(/^sediment:\/\//, '')
+            .replace(/^file-service:\/\//, '');
+          return /^file[_-][A-Za-z0-9]+$/.test(v) ? v : null;
+        }
+
+        function collectCandidateFileIds(root, targetPath, messageId) {
+          const exact = [];
+          const nearby = [];
+          const global = [];
+          const targetName = (targetPath || '').split('/').pop() || '';
+
+          function add(bucket, raw) {
+            const id = normalizeFileId(raw);
+            if (id && !bucket.includes(id)) bucket.push(id);
+          }
+
+          function walk(node, affinity) {
+            if (!node) return;
+            if (typeof node === 'string') return;
+            if (Array.isArray(node)) {
+              for (const item of node) walk(item, affinity);
+              return;
+            }
+            if (typeof node !== 'object') return;
+
+            let localAffinity = affinity;
+            for (const [key, value] of Object.entries(node)) {
+              if (typeof value === 'string') {
+                const sameMessage =
+                  (key === 'id' || key === 'message_id') && value === messageId;
+                const samePath = targetPath && value === targetPath;
+                const sameName = targetName &&
+                  (value === targetName || value.endsWith('/' + targetName));
+                if (sameMessage || samePath || sameName) localAffinity = true;
+              }
+            }
+
+            for (const [key, value] of Object.entries(node)) {
+              if (typeof value === 'string') {
+                if (/file[_-]id|attachment[_-]id|asset_pointer|^id$/i.test(key)) {
+                  if (localAffinity) add(exact, value);
+                  else add(global, value);
+                } else {
+                  const id = normalizeFileId(value);
+                  if (id) {
+                    if (localAffinity) add(nearby, id);
+                    else add(global, id);
+                  }
+                }
+              } else if (value && typeof value === 'object') {
+                walk(value, localAffinity);
+              }
+            }
+          }
+
+          walk(root, false);
+          return [...exact, ...nearby, ...global];
+        }
+
+        function findStringByKeys(root, wantedKeys) {
+          const queue = [root];
+          while (queue.length) {
+            const node = queue.shift();
+            if (!node || typeof node !== 'object') continue;
+            if (Array.isArray(node)) {
+              queue.push(...node);
+              continue;
+            }
+            for (const [key, value] of Object.entries(node)) {
+              if (wantedKeys.includes(key) && typeof value === 'string' && value) {
+                return value;
+              }
+              if (value && typeof value === 'object') queue.push(value);
+            }
+          }
+          return null;
+        }
+
+        async function tryFileIdResolvers(context) {
+          if (!context) return null;
+
+          const convResponse = await request(
+            '/backend-api/conversation/' + encodeURIComponent(context.conversationId)
+          );
+          if (!convResponse.ok) return null;
+
+          const conversation = await convResponse.json();
+          const candidates = collectCandidateFileIds(
+            conversation,
+            context.sandboxPath,
+            context.messageId
+          );
+          if (!candidates.length) return null;
+
+          const gizmoId = findStringByKeys(
+            conversation,
+            ['gizmo_id', 'conversation_template_id']
+          );
+
+          for (const fileId of candidates.slice(0, 24)) {
+            const encodedFile = encodeURIComponent(fileId);
+            const encodedConv = encodeURIComponent(context.conversationId);
+            const routes = [];
+
+            if (gizmoId) {
+              routes.push(
+                '/backend-api/files/download/' + encodedFile +
+                '?gizmo_id=' + encodeURIComponent(gizmoId) +
+                '&check_context_scopes_for_conversation_id=' + encodedConv +
+                '&download_intent=true'
+              );
+            }
+
+            routes.push(
+              '/backend-api/files/download/' + encodedFile +
+              '?conversation_id=' + encodedConv +
+              '&inline=false&download_intent=true',
+              '/backend-api/conversation/' + encodedConv +
+              '/attachment/' + encodedFile + '/download',
+              '/backend-api/files/' + encodedFile + '/download'
+            );
+
+            for (const route of routes) {
+              try {
+                const response = await request(route);
+                if (!response.ok) continue;
+                const text = await response.text();
+                let payload = null;
+                try { payload = JSON.parse(text); } catch (_) {}
+                if (!payload) continue;
+                const next = payload.download_url || payload.downloadUrl ||
+                  payload.signed_url || payload.url;
+                if (next) return next;
+              } catch (_) {}
+            }
+          }
+          return null;
+        }
+
+        async function resolveFile(url, depth, usedLegacy, context) {
+          if (depth > 8) throw new Error('Too many download redirects');
+          context = context || parseConversationContext(url);
 
           const response = await request(url);
           if (!response.ok) {
             const errorText = await response.text().catch(() => '');
+
             if (!usedLegacy && response.status === 404) {
               const fallback = legacySandboxFallback(url);
-              if (fallback) return resolveFile(fallback, depth + 1, true);
+              if (fallback) {
+                try {
+                  return await resolveFile(fallback, depth + 1, true, context);
+                } catch (_) {}
+              }
             }
+
+            if (context && (response.status === 403 || response.status === 404)) {
+              const fileResolver = await tryFileIdResolvers(context);
+              if (fileResolver) {
+                return resolveFile(fileResolver, depth + 1, true, context);
+              }
+            }
+
             throw new Error(
               'HTTP ' + response.status +
               (errorText ? ' ' + errorText.slice(0, 180) : '')
@@ -671,10 +842,26 @@ class FloatingBrowserService : Service() {
             if (payload) {
               const next = payload.download_url || payload.downloadUrl ||
                 payload.signed_url || payload.url;
-              if (next) return resolveFile(next, depth + 1, usedLegacy);
+              if (next) return resolveFile(next, depth + 1, usedLegacy, context);
+
               const reason = payload.error_code || payload.detail ||
                 payload.error_message;
-              if (reason) throw new Error(String(reason));
+              if (reason) {
+                if (context) {
+                  const fileResolver = await tryFileIdResolvers(context);
+                  if (fileResolver) {
+                    return resolveFile(fileResolver, depth + 1, true, context);
+                  }
+                }
+                throw new Error(String(reason));
+              }
+            }
+
+            if (context) {
+              const fileResolver = await tryFileIdResolvers(context);
+              if (fileResolver) {
+                return resolveFile(fileResolver, depth + 1, true, context);
+              }
             }
             throw new Error('Resolver returned no download URL');
           }
@@ -683,7 +870,7 @@ class FloatingBrowserService : Service() {
         }
 
         try {
-          const blob = await resolveFile(initialUrl, 0, false);
+          const blob = await resolveFile(initialUrl, 0, false, null);
           const bytes = new Uint8Array(await blob.arrayBuffer());
           const chunkSize = 131072;
           LynketDownloadBridge.begin(id, $jsName, blob.type || $jsMime);
