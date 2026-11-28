@@ -13,6 +13,7 @@ import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.ContentValues
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -20,6 +21,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
 import android.provider.Settings
 import android.view.ActionMode
 import android.view.Gravity
@@ -29,6 +32,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebView.WebViewTransport
 import android.webkit.RenderProcessGoneDetail
@@ -40,12 +44,15 @@ import android.webkit.URLUtil
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import arun.com.chromer.R
 import arun.com.chromer.browsing.webview.WebViewConfigurator
 import arun.com.chromer.settings.Preferences
 import timber.log.Timber
+import java.io.File
+import java.io.FileOutputStream
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -477,24 +484,74 @@ class FloatingBrowserService : Service() {
         }
       }
 
+      addJavascriptInterface(FloatingDownloadBridge(), "LynketDownloadBridge")
       setDownloadListener { downloadUrl, userAgent, contentDisposition, mimeType, _ ->
-        enqueueDownload(downloadUrl, userAgent, contentDisposition, mimeType)
+        handleDownload(this, downloadUrl, userAgent, contentDisposition, mimeType)
       }
     }
   }
 
-  private fun enqueueDownload(
+  private fun handleDownload(
+    webView: WebView,
     url: String?,
     userAgent: String?,
     contentDisposition: String?,
     mimeType: String?
   ) {
     if (url.isNullOrBlank()) return
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      Timber.w("Unsupported floating download URL: %s", url)
-      return
-    }
+    val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
 
+    when {
+      url.startsWith("http://") || url.startsWith("https://") ->
+        enqueueHttpDownload(url, userAgent, contentDisposition, mimeType)
+
+      url.startsWith("blob:") -> {
+        val jsUrl = org.json.JSONObject.quote(url)
+        val jsName = org.json.JSONObject.quote(fileName)
+        val jsMime = org.json.JSONObject.quote(mimeType ?: "application/octet-stream")
+        webView.evaluateJavascript(
+          """
+          (async function() {
+            try {
+              const response = await fetch($jsUrl);
+              const blob = await response.blob();
+              const reader = new FileReader();
+              reader.onloadend = function() {
+                LynketDownloadBridge.saveDataUrl(
+                  String(reader.result),
+                  $jsName,
+                  blob.type || $jsMime
+                );
+              };
+              reader.onerror = function() {
+                LynketDownloadBridge.reportError("blob-read-failed");
+              };
+              reader.readAsDataURL(blob);
+            } catch (e) {
+              LynketDownloadBridge.reportError(String(e));
+            }
+          })();
+          """.trimIndent(),
+          null
+        )
+      }
+
+      url.startsWith("data:") ->
+        FloatingDownloadBridge().saveDataUrl(url, fileName, mimeType ?: "application/octet-stream")
+
+      else -> {
+        Timber.w("Unsupported floating download URL: %s", url)
+        Toast.makeText(this, "Unsupported download type", Toast.LENGTH_SHORT).show()
+      }
+    }
+  }
+
+  private fun enqueueHttpDownload(
+    url: String,
+    userAgent: String?,
+    contentDisposition: String?,
+    mimeType: String?
+  ) {
     try {
       val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
       val request = DownloadManager.Request(Uri.parse(url)).apply {
@@ -508,15 +565,94 @@ class FloatingBrowserService : Service() {
         CookieManager.getInstance().getCookie(url)?.let { cookie ->
           if (cookie.isNotBlank()) addRequestHeader("Cookie", cookie)
         }
-        addRequestHeader("Referer", url)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-        }
+        webOrigin(url)?.let { addRequestHeader("Referer", it) }
+        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
       }
       val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
       manager.enqueue(request)
+      Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
     } catch (error: Exception) {
-      Timber.e(error, "Floating browser download failed")
+      Timber.e(error, "Floating browser HTTP download failed")
+      Toast.makeText(this, "Download failed", Toast.LENGTH_SHORT).show()
+    }
+  }
+
+  private fun webOrigin(url: String): String? = try {
+    val uri = Uri.parse(url)
+    if (uri.scheme != null && uri.host != null) {
+      uri.scheme + "://" + uri.host + "/"
+    } else null
+  } catch (_: Exception) {
+    null
+  }
+
+  private inner class FloatingDownloadBridge {
+    @JavascriptInterface
+    fun saveDataUrl(dataUrl: String?, fileName: String?, mimeType: String?) {
+      if (dataUrl.isNullOrBlank()) return
+      try {
+        val comma = dataUrl.indexOf(',')
+        if (comma <= 0) throw IllegalArgumentException("Invalid data URL")
+        val header = dataUrl.substring(0, comma)
+        val payload = dataUrl.substring(comma + 1)
+        val bytes = if (header.contains(";base64")) {
+          Base64.decode(payload, Base64.DEFAULT)
+        } else {
+          Uri.decode(payload).toByteArray(Charsets.UTF_8)
+        }
+
+        val safeName = (fileName ?: "download")
+          .replace(Regex("[\\/:*?\"<>|]"), "_")
+          .ifBlank { "download" }
+        val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
+          ?: header.substringAfter("data:", "application/octet-stream").substringBefore(";")
+        saveBytesToDownloads(safeName, resolvedMime, bytes)
+      } catch (error: Exception) {
+        Timber.e(error, "Floating browser blob/data download failed")
+        mainExecutor.execute {
+          Toast.makeText(this@FloatingBrowserService, "Download failed", Toast.LENGTH_SHORT).show()
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun reportError(message: String?) {
+      Timber.e("Floating browser blob download JS error: %s", message)
+      mainExecutor.execute {
+        Toast.makeText(this@FloatingBrowserService, "Download failed", Toast.LENGTH_SHORT).show()
+      }
+    }
+  }
+
+  private fun saveBytesToDownloads(fileName: String, mimeType: String, bytes: ByteArray) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+      }
+      val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+      val uri = contentResolver.insert(collection, values)
+        ?: throw IllegalStateException("Unable to create download entry")
+      try {
+        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+          ?: throw IllegalStateException("Unable to open download output")
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        contentResolver.update(uri, values, null, null)
+      } catch (error: Exception) {
+        contentResolver.delete(uri, null, null)
+        throw error
+      }
+    } else {
+      @Suppress("DEPRECATION")
+      val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+      if (!downloads.exists()) downloads.mkdirs()
+      FileOutputStream(File(downloads, fileName)).use { it.write(bytes) }
+    }
+    mainExecutor.execute {
+      Toast.makeText(this, "Saved to Downloads", Toast.LENGTH_SHORT).show()
     }
   }
 

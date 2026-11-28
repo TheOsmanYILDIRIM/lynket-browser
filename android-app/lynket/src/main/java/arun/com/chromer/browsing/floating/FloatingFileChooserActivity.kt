@@ -7,63 +7,77 @@ import android.os.Bundle
 import android.webkit.WebChromeClient
 
 /**
- * Thin Activity bridge for WebView file inputs hosted by FloatingBrowserService.
- * A Service/overlay cannot receive activity results directly, so this activity
- * launches Android's normal document/photo picker and returns the selected URIs
- * to the live WebView callback in the same process.
+ * Activity-result bridge for file inputs hosted inside the service-owned overlay WebView.
+ * It must remain in the back stack while Android's picker is in front; therefore it is
+ * deliberately NOT a noHistory activity.
  */
 class FloatingFileChooserActivity : Activity() {
 
   companion object {
     const val EXTRA_REQUEST_ID = "floating_file_chooser_request_id"
     const val EXTRA_CHOOSER_INTENT = "floating_file_chooser_intent"
+    private const val STATE_REQUEST_ID = "state_request_id"
+    private const val STATE_LAUNCHED = "state_launched"
     private const val REQUEST_PICK_FILE = 5401
   }
 
   private var requestId: Long = -1L
+  private var launched = false
+  private var resultDelivered = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    requestId = intent.getLongExtra(EXTRA_REQUEST_ID, -1L)
+    requestId = savedInstanceState?.getLong(STATE_REQUEST_ID)
+      ?: intent.getLongExtra(EXTRA_REQUEST_ID, -1L)
+    launched = savedInstanceState?.getBoolean(STATE_LAUNCHED, false) ?: false
+
     if (requestId < 0L) {
       finish()
       return
     }
 
-    if (savedInstanceState == null) {
+    if (!launched) {
       @Suppress("DEPRECATION")
       val chooserIntent = intent.getParcelableExtra<Intent>(EXTRA_CHOOSER_INTENT)
       if (chooserIntent == null) {
         FloatingBrowserService.cancelFileChooser(requestId)
+        resultDelivered = true
         finish()
         return
       }
       try {
+        launched = true
         startActivityForResult(chooserIntent, REQUEST_PICK_FILE)
       } catch (error: Exception) {
         FloatingBrowserService.cancelFileChooser(requestId)
+        resultDelivered = true
         finish()
       }
     }
   }
 
-  @Deprecated("Deprecated in Android API; retained for this project's min/compile SDK.")
+  override fun onSaveInstanceState(outState: Bundle) {
+    outState.putLong(STATE_REQUEST_ID, requestId)
+    outState.putBoolean(STATE_LAUNCHED, launched)
+    super.onSaveInstanceState(outState)
+  }
+
+  @Deprecated("Deprecated Android API retained for compatibility with this project's SDK.")
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     super.onActivityResult(requestCode, resultCode, data)
     if (requestCode != REQUEST_PICK_FILE) return
 
     val uris: Array<Uri>? = if (resultCode == RESULT_OK) {
       WebChromeClient.FileChooserParams.parseResult(resultCode, data)
-    } else {
-      null
-    }
+    } else null
+
     FloatingBrowserService.deliverFileChooserResult(requestId, uris)
+    resultDelivered = true
     finish()
   }
 
   override fun onDestroy() {
-    if (isFinishing && requestId >= 0L) {
-      // No-op if a result already consumed the callback.
+    if (isFinishing && !resultDelivered && requestId >= 0L) {
       FloatingBrowserService.cancelFileChooser(requestId)
     }
     super.onDestroy()
