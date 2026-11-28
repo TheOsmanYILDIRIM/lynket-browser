@@ -740,12 +740,13 @@ class FloatingBrowserService : Service() {
       Timber.w(error, "Inline ChatGPT resolver failed; trying conversation file list")
     }
 
-    val candidates = listConversationFiles(context.conversationId, authHeaders)
+    val resolvedContext = context ?: throw ResolverException("missing-interpreter-context")
+    val candidates = listConversationFiles(resolvedContext.conversationId, authHeaders)
     if (candidates.isEmpty()) {
       throw ResolverException("files-list-empty")
     }
 
-    val wanted = context.sandboxPath.substringAfterLast('/').ifBlank { fallbackName }
+    val wanted = resolvedContext.sandboxPath.substringAfterLast('/').ifBlank { fallbackName }
     val exact = candidates.filter { record ->
       record.name?.substringAfterLast('/')?.equals(wanted, ignoreCase = true) == true
     }
@@ -757,7 +758,7 @@ class FloatingBrowserService : Service() {
         append("https://chatgpt.com/backend-api/files/download/")
         append(Uri.encode(record.id))
         append("?check_context_scopes_for_conversation_id=")
-        append(Uri.encode(context.conversationId))
+        append(Uri.encode(resolvedContext.conversationId))
         append("&download_intent=true")
       }
       try {
@@ -777,7 +778,7 @@ class FloatingBrowserService : Service() {
         append("https://chatgpt.com/backend-api/files/download/")
         append(Uri.encode(record.id))
         append("?conversation_id=")
-        append(Uri.encode(context.conversationId))
+        append(Uri.encode(resolvedContext.conversationId))
         append("&inline=false&download_intent=true")
       }
       try {
