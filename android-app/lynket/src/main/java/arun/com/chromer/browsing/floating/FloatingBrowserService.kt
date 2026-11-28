@@ -36,6 +36,7 @@ import android.webkit.ValueCallback
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.URLUtil
@@ -52,9 +53,12 @@ import timber.log.Timber
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -110,6 +114,8 @@ class FloatingBrowserService : Service() {
   )
   private val pickerOverlayStates = LinkedHashMap<Long, OverlayPickerState>()
   private val downloadSinks = ConcurrentHashMap<Long, DownloadSink>()
+  private val chatGptAuthHeaders = ConcurrentHashMap<String, String>()
+  private val downloadExecutor = Executors.newSingleThreadExecutor()
 
   private val preferenceListener =
     SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -162,6 +168,7 @@ class FloatingBrowserService : Service() {
     defaultPreferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
     windows.values.toList().forEach { destroyWindow(it, stopWhenEmpty = false) }
     windows.clear()
+    downloadExecutor.shutdownNow()
     downloadSinks.entries.toList().forEach { (id, sink) ->
       try { sink.output.close() } catch (_: Exception) {}
       sink.mediaStoreUri?.let { uri ->
@@ -477,6 +484,14 @@ class FloatingBrowserService : Service() {
           return handleNavigation(url?.let(Uri::parse))
         }
 
+        override fun shouldInterceptRequest(
+          view: WebView?,
+          request: WebResourceRequest?
+        ): WebResourceResponse? {
+          request?.let(::captureChatGptRequestHeaders)
+          return super.shouldInterceptRequest(view, request)
+        }
+
         override fun onPageFinished(view: WebView?, url: String?) {
           super.onPageFinished(view, url)
           view?.let { applyConfiguredZoom(it, injectCss = true) }
@@ -545,6 +560,30 @@ class FloatingBrowserService : Service() {
     }
   }
 
+  private fun captureChatGptRequestHeaders(request: WebResourceRequest) {
+    val uri = request.url ?: return
+    val host = uri.host?.lowercase() ?: return
+    if (host != "chatgpt.com" || !uri.path.orEmpty().startsWith("/backend-api/")) return
+
+    val allowed = setOf(
+      "authorization",
+      "oai-device-id",
+      "oai-session-id",
+      "oai-language",
+      "oai-account-id",
+      "chatgpt-account-id",
+      "openai-organization",
+      "openai-project",
+      "oai-client-version",
+      "oai-client-build-number"
+    )
+    request.requestHeaders.forEach { (name, value) ->
+      if (allowed.contains(name.lowercase()) && value.isNotBlank()) {
+        chatGptAuthHeaders[name] = value
+      }
+    }
+  }
+
   private fun handleDownload(
     webView: WebView,
     url: String?,
@@ -553,348 +592,456 @@ class FloatingBrowserService : Service() {
     mimeType: String?
   ) {
     if (url.isNullOrBlank()) return
-    val downloadId = nextDownloadId.getAndIncrement()
     val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
       .replace(Regex("[\\\\/:*?\"<>|]"), "_")
       .ifBlank { "download" }
+
+    when {
+      url.startsWith("blob:") || url.startsWith("data:") ->
+        downloadBlobOrData(webView, url, fileName, mimeType)
+
+      isChatGptUrl(url) -> {
+        Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
+        val headers = HashMap(chatGptAuthHeaders)
+        downloadExecutor.execute {
+          try {
+            downloadChatGptFile(url, fileName, mimeType, headers)
+            mainExecutor.execute {
+              Toast.makeText(this, "Saved to Downloads", Toast.LENGTH_SHORT).show()
+            }
+          } catch (error: Exception) {
+            Timber.e(error, "ChatGPT native download failed")
+            val message = error.message?.take(80)?.replace('\n', ' ') ?: "unknown"
+            mainExecutor.execute {
+              Toast.makeText(
+                this,
+                "Download failed ($message)",
+                Toast.LENGTH_LONG
+              ).show()
+            }
+          }
+        }
+      }
+
+      url.startsWith("http://") || url.startsWith("https://") ->
+        enqueueHttpDownload(url, userAgent, contentDisposition, mimeType)
+
+      else -> {
+        Timber.w("Unsupported floating download URL: %s", url)
+        Toast.makeText(this, "Unsupported download type", Toast.LENGTH_SHORT).show()
+      }
+    }
+  }
+
+  private fun isChatGptUrl(value: String): Boolean = try {
+    Uri.parse(value).host?.equals("chatgpt.com", ignoreCase = true) == true
+  } catch (_: Exception) {
+    false
+  }
+
+  private data class ChatGptFileRecord(
+    val id: String,
+    val name: String?,
+    val mime: String?
+  )
+
+  private fun downloadChatGptFile(
+    initialUrl: String,
+    fallbackName: String,
+    fallbackMime: String?,
+    authHeaders: Map<String, String>
+  ) {
+    val initialUri = Uri.parse(initialUrl)
+    val context = parseInterpreterContext(initialUri)
+
+    try {
+      downloadResolvedHttp(
+        initialUrl,
+        fallbackName,
+        fallbackMime,
+        authHeaders,
+        allowAuth = true
+      )
+      return
+    } catch (error: HttpStatusException) {
+      if (context == null || (error.status != 403 && error.status != 404)) throw error
+      Timber.w(error, "Inline ChatGPT download failed; trying conversation file list")
+    } catch (error: ResolverException) {
+      if (context == null) throw error
+      Timber.w(error, "Inline ChatGPT resolver failed; trying conversation file list")
+    }
+
+    val candidates = listConversationFiles(context.conversationId, authHeaders)
+    if (candidates.isEmpty()) {
+      throw ResolverException("files-list-empty")
+    }
+
+    val wanted = context.sandboxPath.substringAfterLast('/').ifBlank { fallbackName }
+    val exact = candidates.filter { record ->
+      record.name?.substringAfterLast('/')?.equals(wanted, ignoreCase = true) == true
+    }
+    val ordered = if (exact.isNotEmpty()) exact else candidates
+
+    var lastError: Exception? = null
+    for (record in ordered.take(40)) {
+      val resolver = buildString {
+        append("https://chatgpt.com/backend-api/files/download/")
+        append(Uri.encode(record.id))
+        append("?check_context_scopes_for_conversation_id=")
+        append(Uri.encode(context.conversationId))
+        append("&download_intent=true")
+      }
+      try {
+        downloadResolvedHttp(
+          resolver,
+          record.name?.substringAfterLast('/') ?: wanted,
+          record.mime ?: fallbackMime,
+          authHeaders,
+          allowAuth = true
+        )
+        return
+      } catch (error: Exception) {
+        lastError = error
+      }
+
+      val conversationScoped = buildString {
+        append("https://chatgpt.com/backend-api/files/download/")
+        append(Uri.encode(record.id))
+        append("?conversation_id=")
+        append(Uri.encode(context.conversationId))
+        append("&inline=false&download_intent=true")
+      }
+      try {
+        downloadResolvedHttp(
+          conversationScoped,
+          record.name?.substringAfterLast('/') ?: wanted,
+          record.mime ?: fallbackMime,
+          authHeaders,
+          allowAuth = true
+        )
+        return
+      } catch (error: Exception) {
+        lastError = error
+      }
+    }
+
+    throw lastError ?: ResolverException("file-id-resolution-failed")
+  }
+
+  private data class InterpreterContext(
+    val conversationId: String,
+    val sandboxPath: String
+  )
+
+  private fun parseInterpreterContext(uri: Uri): InterpreterContext? {
+    val segments = uri.pathSegments ?: return null
+    val conversationIndex = segments.indexOf("conversation")
+    if (conversationIndex < 0 || conversationIndex + 2 >= segments.size) return null
+    if (segments.getOrNull(conversationIndex + 2) != "interpreter") return null
+    val conversationId = segments.getOrNull(conversationIndex + 1) ?: return null
+    val sandboxPath = uri.getQueryParameter("sandbox_path") ?: ""
+    return InterpreterContext(conversationId, sandboxPath)
+  }
+
+  private fun listConversationFiles(
+    conversationId: String,
+    authHeaders: Map<String, String>
+  ): List<ChatGptFileRecord> {
+    val results = LinkedHashMap<String, ChatGptFileRecord>()
+    var cursor: String? = null
+    var offset: Int? = null
+
+    repeat(20) {
+      val url = buildString {
+        append("https://chatgpt.com/backend-api/conversations/")
+        append(Uri.encode(conversationId))
+        append("/files?limit=200")
+        cursor?.let {
+          append("&cursor=")
+          append(Uri.encode(it))
+        }
+        offset?.let { append("&offset=$it") }
+      }
+
+      val response = httpGetBytes(url, authHeaders, sendAuth = true)
+      if (response.status != 200) throw HttpStatusException(response.status, "files-list")
+      val json = org.json.JSONTokener(String(response.bytes, Charsets.UTF_8)).nextValue()
+      collectFileRecords(json, results)
+
+      val root = json as? org.json.JSONObject ?: return@repeat
+      val nextCursor = findJsonString(root, "next_cursor")
+      val nextOffset = findJsonInt(root, "next_offset")
+      val hasMore = findJsonBoolean(root, "has_more")
+        ?: findJsonBoolean(root, "has_next_page")
+        ?: false
+
+      if (!hasMore && nextCursor == null && nextOffset == null) return results.values.toList()
+      if (nextCursor != null && nextCursor != cursor) {
+        cursor = nextCursor
+        offset = null
+      } else if (nextOffset != null && nextOffset != offset) {
+        offset = nextOffset
+        cursor = null
+      } else {
+        return results.values.toList()
+      }
+    }
+    return results.values.toList()
+  }
+
+  private fun collectFileRecords(
+    value: Any?,
+    out: MutableMap<String, ChatGptFileRecord>
+  ) {
+    when (value) {
+      is org.json.JSONObject -> {
+        val id = sequenceOf("file_id", "id")
+          .mapNotNull { key -> value.optString(key, null) }
+          .firstOrNull { it.startsWith("file_") || it.startsWith("file-") }
+        if (id != null && !out.containsKey(id)) {
+          val name = sequenceOf("filename", "file_name", "name")
+            .mapNotNull { key -> value.optString(key, null) }
+            .firstOrNull { it.isNotBlank() }
+          val mime = sequenceOf("mime_type", "mimetype", "mime")
+            .mapNotNull { key -> value.optString(key, null) }
+            .firstOrNull { it.isNotBlank() }
+          out[id] = ChatGptFileRecord(id, name, mime)
+        }
+        val keys = value.keys()
+        while (keys.hasNext()) collectFileRecords(value.opt(keys.next()), out)
+      }
+      is org.json.JSONArray -> {
+        for (index in 0 until value.length()) collectFileRecords(value.opt(index), out)
+      }
+    }
+  }
+
+  private fun findJsonString(root: org.json.JSONObject, key: String): String? {
+    if (root.has(key)) return root.optString(key, null)?.takeIf { it.isNotBlank() }
+    val keys = root.keys()
+    while (keys.hasNext()) {
+      val value = root.opt(keys.next())
+      if (value is org.json.JSONObject) {
+        findJsonString(value, key)?.let { return it }
+      }
+    }
+    return null
+  }
+
+  private fun findJsonInt(root: org.json.JSONObject, key: String): Int? {
+    if (root.has(key)) {
+      val value = root.opt(key)
+      if (value is Number) return value.toInt()
+    }
+    val keys = root.keys()
+    while (keys.hasNext()) {
+      val value = root.opt(keys.next())
+      if (value is org.json.JSONObject) {
+        findJsonInt(value, key)?.let { return it }
+      }
+    }
+    return null
+  }
+
+  private fun findJsonBoolean(root: org.json.JSONObject, key: String): Boolean? {
+    if (root.has(key)) {
+      val value = root.opt(key)
+      if (value is Boolean) return value
+    }
+    val keys = root.keys()
+    while (keys.hasNext()) {
+      val value = root.opt(keys.next())
+      if (value is org.json.JSONObject) {
+        findJsonBoolean(value, key)?.let { return it }
+      }
+    }
+    return null
+  }
+
+  private data class HttpBytes(
+    val status: Int,
+    val contentType: String?,
+    val contentDisposition: String?,
+    val bytes: ByteArray
+  )
+
+  private class HttpStatusException(val status: Int, stage: String) :
+    Exception("HTTP-$status-$stage")
+
+  private class ResolverException(stage: String) : Exception(stage)
+
+  private fun httpGetBytes(
+    value: String,
+    headers: Map<String, String>,
+    sendAuth: Boolean
+  ): HttpBytes {
+    val connection = (URL(value).openConnection() as HttpURLConnection).apply {
+      requestMethod = "GET"
+      instanceFollowRedirects = true
+      connectTimeout = 20000
+      readTimeout = 60000
+      useCaches = false
+      setRequestProperty("Accept", "*/*")
+      if (sendAuth) {
+        headers.forEach { (name, headerValue) ->
+          setRequestProperty(name, headerValue)
+        }
+        CookieManager.getInstance().getCookie(value)?.let { cookie ->
+          if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie)
+        }
+      }
+    }
+    return try {
+      val status = connection.responseCode
+      val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+      HttpBytes(
+        status = status,
+        contentType = connection.contentType,
+        contentDisposition = connection.getHeaderField("Content-Disposition"),
+        bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+      )
+    } finally {
+      connection.disconnect()
+    }
+  }
+
+  private fun downloadResolvedHttp(
+    value: String,
+    fallbackName: String,
+    fallbackMime: String?,
+    authHeaders: Map<String, String>,
+    allowAuth: Boolean,
+    depth: Int = 0
+  ) {
+    if (depth > 8) throw ResolverException("too-many-download-hops")
+    val uri = Uri.parse(value)
+    val internal = uri.host?.equals("chatgpt.com", ignoreCase = true) == true
+    val connection = (URL(value).openConnection() as HttpURLConnection).apply {
+      requestMethod = "GET"
+      instanceFollowRedirects = true
+      connectTimeout = 20000
+      readTimeout = 120000
+      useCaches = false
+      setRequestProperty("Accept", "*/*")
+      if (internal && allowAuth) {
+        authHeaders.forEach { (name, headerValue) ->
+          setRequestProperty(name, headerValue)
+        }
+        CookieManager.getInstance().getCookie(value)?.let { cookie ->
+          if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie)
+        }
+      }
+    }
+
+    try {
+      val status = connection.responseCode
+      if (status !in 200..299) throw HttpStatusException(status, "download")
+
+      val contentType = connection.contentType.orEmpty()
+      val disposition = connection.getHeaderField("Content-Disposition")
+      val likelyJson = contentType.contains("json", ignoreCase = true)
+
+      if (likelyJson) {
+        val text = connection.inputStream.bufferedReader().use { it.readText() }
+        val json = try {
+          org.json.JSONObject(text)
+        } catch (_: Exception) {
+          throw ResolverException("invalid-resolver-json")
+        }
+        val next = sequenceOf("download_url", "downloadUrl", "signed_url", "url")
+          .mapNotNull { key -> json.optString(key, null) }
+          .firstOrNull { it.isNotBlank() }
+        if (next != null) {
+          val nextName = json.optString("file_name", fallbackName).substringAfterLast('/')
+          downloadResolvedHttp(
+            next,
+            nextName.ifBlank { fallbackName },
+            fallbackMime,
+            authHeaders,
+            allowAuth = false,
+            depth = depth + 1
+          )
+          return
+        }
+        val detail = json.optString("detail", json.optString("error_code", "resolver-error"))
+        throw ResolverException(detail.take(80))
+      }
+
+      val resolvedName = URLUtil.guessFileName(value, disposition, contentType)
+        .takeIf { it.isNotBlank() }
+        ?: fallbackName
+      val resolvedMime = contentType.substringBefore(';').takeIf { it.isNotBlank() }
+        ?: fallbackMime
+        ?: "application/octet-stream"
+      val sink = openDownloadSink(resolvedName, resolvedMime)
+      try {
+        connection.inputStream.use { input ->
+          val buffer = ByteArray(64 * 1024)
+          while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            sink.output.write(buffer, 0, count)
+          }
+        }
+        sink.output.flush()
+        sink.output.close()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          sink.mediaStoreUri?.let { mediaUri ->
+            val values = ContentValues().apply {
+              put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            contentResolver.update(mediaUri, values, null, null)
+          }
+        }
+      } catch (error: Exception) {
+        try { sink.output.close() } catch (_: Exception) {}
+        sink.mediaStoreUri?.let { mediaUri ->
+          try { contentResolver.delete(mediaUri, null, null) } catch (_: Exception) {}
+        }
+        throw error
+      }
+    } finally {
+      connection.disconnect()
+    }
+  }
+
+  private fun downloadBlobOrData(
+    webView: WebView,
+    url: String,
+    fileName: String,
+    mimeType: String?
+  ) {
+    val downloadId = nextDownloadId.getAndIncrement()
     val jsUrl = org.json.JSONObject.quote(url)
     val jsName = org.json.JSONObject.quote(fileName)
     val jsMime = org.json.JSONObject.quote(mimeType ?: "application/octet-stream")
-    val jsUserAgent = org.json.JSONObject.quote(userAgent ?: "")
-    val jsContentDisposition = org.json.JSONObject.quote(contentDisposition ?: "")
-
-    // ChatGPT's generated-file links are resolver endpoints, not always raw file bytes.
-    // Mirror the web client/scraper flow inside the already-authenticated page:
-    // 1) obtain the short-lived bearer token from /api/auth/session,
-    // 2) resolve interpreter/files endpoints to download_url,
-    // 3) follow same-origin estuary or signed CDN URLs,
-    // 4) fall back to the older download_from_sandbox/v2 route for sandbox outputs,
-    // 5) stream the final bytes to Android in bounded chunks.
     webView.evaluateJavascript(
       """
       (async function() {
         const id = $downloadId;
-        const initialUrl = $jsUrl;
-        let bearer = null;
-
-        function isChatGptHost(url) {
-          try {
-            const host = new URL(url, location.href).hostname;
-            return host === location.hostname || host.endsWith('.openai.com');
-          } catch (_) {
-            return false;
-          }
-        }
-
-        function isResolverUrl(url) {
-          try {
-            const p = new URL(url, location.href).pathname;
-            return /\/backend-api\/conversation\/[^/]+\/interpreter\/download$/.test(p) ||
-              /\/backend-api\/conversation\/[^/]+\/download_from_sandbox\/v2$/.test(p) ||
-              /\/backend-api\/files\/download\/[^/]+$/.test(p) ||
-              /\/backend-api\/files\/[^/]+\/download$/.test(p) ||
-              /\/backend-api\/conversation\/[^/]+\/attachment\/[^/]+\/download$/.test(p);
-          } catch (_) {
-            return false;
-          }
-        }
-
-        function legacySandboxFallback(url) {
-          try {
-            const u = new URL(url, location.href);
-            const m = u.pathname.match(/^\/backend-api\/conversation\/([^/]+)\/interpreter\/download$/);
-            if (!m) return null;
-            const messageId = u.searchParams.get('message_id');
-            const sandboxPath = u.searchParams.get('sandbox_path');
-            if (!messageId || !sandboxPath) return null;
-            const q = new URLSearchParams({
-              message_id: messageId,
-              sandbox_path: sandboxPath
-            });
-            return '/backend-api/conversation/' + encodeURIComponent(m[1]) +
-              '/download_from_sandbox/v2?' + q.toString();
-          } catch (_) {
-            return null;
-          }
-        }
-
-        async function getBearer() {
-          if (bearer !== null) return bearer;
-          bearer = '';
-          try {
-            const r = await fetch('/api/auth/session', {
-              credentials: 'include',
-              headers: { 'Accept': 'application/json' }
-            });
-            if (r.ok) {
-              const data = await r.json();
-              bearer = data.accessToken || data.access_token || '';
-            }
-          } catch (_) {}
-          return bearer;
-        }
-
-        async function request(url) {
-          const resolved = new URL(url, location.href);
-          const headers = { 'Accept': '*/*' };
-          if (isChatGptHost(resolved.href)) {
-            const token = await getBearer();
-            if (token) headers['Authorization'] = 'Bearer ' + token;
-          }
-          return fetch(resolved.href, {
-            method: 'GET',
-            credentials: resolved.origin === location.origin ? 'include' : 'omit',
-            headers
-          });
-        }
-
-        function parseConversationContext(url) {
-          try {
-            const u = new URL(url, location.href);
-            const m = u.pathname.match(/^\/backend-api\/conversation\/([^/]+)\/interpreter\/download$/);
-            if (!m) return null;
-            return {
-              conversationId: decodeURIComponent(m[1]),
-              messageId: u.searchParams.get('message_id') || '',
-              sandboxPath: u.searchParams.get('sandbox_path') || ''
-            };
-          } catch (_) {
-            return null;
-          }
-        }
-
-        function normalizeFileId(value) {
-          if (typeof value !== 'string') return null;
-          let v = value.trim();
-          v = v.replace(/^sediment:\/\//, '')
-            .replace(/^file-service:\/\//, '');
-          return /^file[_-][A-Za-z0-9]+$/.test(v) ? v : null;
-        }
-
-        function collectCandidateFileIds(root, targetPath, messageId) {
-          const exact = [];
-          const nearby = [];
-          const global = [];
-          const targetName = (targetPath || '').split('/').pop() || '';
-
-          function add(bucket, raw) {
-            const id = normalizeFileId(raw);
-            if (id && !bucket.includes(id)) bucket.push(id);
-          }
-
-          function walk(node, affinity) {
-            if (!node) return;
-            if (typeof node === 'string') return;
-            if (Array.isArray(node)) {
-              for (const item of node) walk(item, affinity);
-              return;
-            }
-            if (typeof node !== 'object') return;
-
-            let localAffinity = affinity;
-            for (const [key, value] of Object.entries(node)) {
-              if (typeof value === 'string') {
-                const sameMessage =
-                  (key === 'id' || key === 'message_id') && value === messageId;
-                const samePath = targetPath && value === targetPath;
-                const sameName = targetName &&
-                  (value === targetName || value.endsWith('/' + targetName));
-                if (sameMessage || samePath || sameName) localAffinity = true;
-              }
-            }
-
-            for (const [key, value] of Object.entries(node)) {
-              if (typeof value === 'string') {
-                if (/file[_-]id|attachment[_-]id|asset_pointer|^id$/i.test(key)) {
-                  if (localAffinity) add(exact, value);
-                  else add(global, value);
-                } else {
-                  const id = normalizeFileId(value);
-                  if (id) {
-                    if (localAffinity) add(nearby, id);
-                    else add(global, id);
-                  }
-                }
-              } else if (value && typeof value === 'object') {
-                walk(value, localAffinity);
-              }
-            }
-          }
-
-          walk(root, false);
-          return [...exact, ...nearby, ...global];
-        }
-
-        function findStringByKeys(root, wantedKeys) {
-          const queue = [root];
-          while (queue.length) {
-            const node = queue.shift();
-            if (!node || typeof node !== 'object') continue;
-            if (Array.isArray(node)) {
-              queue.push(...node);
-              continue;
-            }
-            for (const [key, value] of Object.entries(node)) {
-              if (wantedKeys.includes(key) && typeof value === 'string' && value) {
-                return value;
-              }
-              if (value && typeof value === 'object') queue.push(value);
-            }
-          }
-          return null;
-        }
-
-        async function tryFileIdResolvers(context) {
-          if (!context) return null;
-
-          const convResponse = await request(
-            '/backend-api/conversation/' + encodeURIComponent(context.conversationId)
-          );
-          if (!convResponse.ok) return null;
-
-          const conversation = await convResponse.json();
-          const candidates = collectCandidateFileIds(
-            conversation,
-            context.sandboxPath,
-            context.messageId
-          );
-          if (!candidates.length) return null;
-
-          const gizmoId = findStringByKeys(
-            conversation,
-            ['gizmo_id', 'conversation_template_id']
-          );
-
-          for (const fileId of candidates.slice(0, 24)) {
-            const encodedFile = encodeURIComponent(fileId);
-            const encodedConv = encodeURIComponent(context.conversationId);
-            const routes = [];
-
-            if (gizmoId) {
-              routes.push(
-                '/backend-api/files/download/' + encodedFile +
-                '?gizmo_id=' + encodeURIComponent(gizmoId) +
-                '&check_context_scopes_for_conversation_id=' + encodedConv +
-                '&download_intent=true'
-              );
-            }
-
-            routes.push(
-              '/backend-api/files/download/' + encodedFile +
-              '?conversation_id=' + encodedConv +
-              '&inline=false&download_intent=true',
-              '/backend-api/conversation/' + encodedConv +
-              '/attachment/' + encodedFile + '/download',
-              '/backend-api/files/' + encodedFile + '/download'
-            );
-
-            for (const route of routes) {
-              try {
-                const response = await request(route);
-                if (!response.ok) continue;
-                const text = await response.text();
-                let payload = null;
-                try { payload = JSON.parse(text); } catch (_) {}
-                if (!payload) continue;
-                const next = payload.download_url || payload.downloadUrl ||
-                  payload.signed_url || payload.url;
-                if (next) return next;
-              } catch (_) {}
-            }
-          }
-          return null;
-        }
-
-        async function resolveFile(url, depth, usedLegacy, context) {
-          if (depth > 8) throw new Error('Too many download redirects');
-          context = context || parseConversationContext(url);
-
-          const response = await request(url);
-          if (!response.ok) {
-            const errorText = await response.text().catch(() => '');
-
-            if (!usedLegacy && response.status === 404) {
-              const fallback = legacySandboxFallback(url);
-              if (fallback) {
-                try {
-                  return await resolveFile(fallback, depth + 1, true, context);
-                } catch (_) {}
-              }
-            }
-
-            if (context && (response.status === 403 || response.status === 404)) {
-              const fileResolver = await tryFileIdResolvers(context);
-              if (fileResolver) {
-                return resolveFile(fileResolver, depth + 1, true, context);
-              }
-            }
-
-            throw new Error(
-              'HTTP ' + response.status +
-              (errorText ? ' ' + errorText.slice(0, 180) : '')
-            );
-          }
-
-          if (isResolverUrl(url)) {
-            const text = await response.text();
-            let payload = null;
-            try { payload = JSON.parse(text); } catch (_) {}
-            if (payload) {
-              const next = payload.download_url || payload.downloadUrl ||
-                payload.signed_url || payload.url;
-              if (next) return resolveFile(next, depth + 1, usedLegacy, context);
-
-              const reason = payload.error_code || payload.detail ||
-                payload.error_message;
-              if (reason) {
-                if (context) {
-                  const fileResolver = await tryFileIdResolvers(context);
-                  if (fileResolver) {
-                    return resolveFile(fileResolver, depth + 1, true, context);
-                  }
-                }
-                throw new Error(String(reason));
-              }
-            }
-
-            if (context) {
-              const fileResolver = await tryFileIdResolvers(context);
-              if (fileResolver) {
-                return resolveFile(fileResolver, depth + 1, true, context);
-              }
-            }
-            throw new Error('Resolver returned no download URL');
-          }
-
-          return response.blob();
-        }
-
         try {
-          const blob = await resolveFile(initialUrl, 0, false, null);
+          const response = await fetch($jsUrl, { credentials: 'include' });
+          if (!response.ok && !$jsUrl.startsWith('blob:') && !$jsUrl.startsWith('data:')) {
+            throw new Error('HTTP ' + response.status);
+          }
+          const blob = await response.blob();
           const bytes = new Uint8Array(await blob.arrayBuffer());
-          const chunkSize = 131072;
+          const chunkSize = 65536;
           LynketDownloadBridge.begin(id, $jsName, blob.type || $jsMime);
           for (let offset = 0; offset < bytes.length; offset += chunkSize) {
             const part = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
             let binary = '';
-            for (let i = 0; i < part.length; i += 0x8000) {
+            for (let i = 0; i < part.length; i += 0x4000) {
               binary += String.fromCharCode.apply(
                 null,
-                part.subarray(i, Math.min(i + 0x8000, part.length))
+                part.subarray(i, Math.min(i + 0x4000, part.length))
               );
             }
             LynketDownloadBridge.chunk(id, btoa(binary));
           }
           LynketDownloadBridge.finish(id);
         } catch (e) {
-          LynketDownloadBridge.fail(
-            id,
-            String(e),
-            initialUrl,
-            $jsUserAgent,
-            $jsContentDisposition,
-            $jsMime
-          );
+          LynketDownloadBridge.fail(id, String(e), "", "", "", $jsMime);
         }
       })();
       """.trimIndent(),
