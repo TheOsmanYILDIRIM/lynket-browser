@@ -46,9 +46,11 @@ class FloatingFileChooserActivity : Activity() {
         return
       }
       try {
+        FloatingBrowserService.setSystemPickerVisible(true)
         launched = true
         startActivityForResult(chooserIntent, REQUEST_PICK_FILE)
       } catch (error: Exception) {
+        FloatingBrowserService.setSystemPickerVisible(false)
         FloatingBrowserService.cancelFileChooser(requestId)
         resultDelivered = true
         finish()
@@ -71,6 +73,7 @@ class FloatingFileChooserActivity : Activity() {
       WebChromeClient.FileChooserParams.parseResult(resultCode, data)
     } else null
 
+    FloatingBrowserService.setSystemPickerVisible(false)
     FloatingBrowserService.deliverFileChooserResult(requestId, uris)
     resultDelivered = true
     finish()
@@ -78,6 +81,7 @@ class FloatingFileChooserActivity : Activity() {
 
   override fun onDestroy() {
     if (isFinishing && !resultDelivered && requestId >= 0L) {
+      FloatingBrowserService.setSystemPickerVisible(false)
       FloatingBrowserService.cancelFileChooser(requestId)
     }
     super.onDestroy()

@@ -72,6 +72,7 @@ class FloatingBrowserService : Service() {
     private val nextWindowId = AtomicLong(1L)
     private val nextFileChooserId = AtomicLong(1L)
     private val fileChooserCallbacks = ConcurrentHashMap<Long, ValueCallback<Array<Uri>>>()
+    @Volatile private var activeService: FloatingBrowserService? = null
 
     internal fun deliverFileChooserResult(requestId: Long, uris: Array<Uri>?) {
       fileChooserCallbacks.remove(requestId)?.onReceiveValue(uris)
@@ -79,6 +80,10 @@ class FloatingBrowserService : Service() {
 
     internal fun cancelFileChooser(requestId: Long) {
       fileChooserCallbacks.remove(requestId)?.onReceiveValue(null)
+    }
+
+    internal fun setSystemPickerVisible(visible: Boolean) {
+      activeService?.setSystemPickerVisibleInternal(visible)
     }
 
     @JvmStatic
@@ -98,6 +103,9 @@ class FloatingBrowserService : Service() {
   private val defaultPreferences by lazy {
     Preferences.get(this).getDefaultSharedPreferences()
   }
+  private data class OverlayPickerState(val flags: Int, val alpha: Float)
+  private val pickerOverlayStates = LinkedHashMap<Long, OverlayPickerState>()
+
   private val preferenceListener =
     SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
       if (key == Preferences.FLOATING_BROWSER_ZOOM) {
@@ -109,6 +117,7 @@ class FloatingBrowserService : Service() {
 
   override fun onCreate() {
     super.onCreate()
+    activeService = this
     startForeground(NOTIFICATION_ID, buildNotification())
     windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
     defaultPreferences.registerOnSharedPreferenceChangeListener(preferenceListener)
@@ -144,10 +153,43 @@ class FloatingBrowserService : Service() {
   }
 
   override fun onDestroy() {
+    if (activeService === this) activeService = null
     defaultPreferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
     windows.values.toList().forEach { destroyWindow(it, stopWhenEmpty = false) }
     windows.clear()
     super.onDestroy()
+  }
+
+  private fun setSystemPickerVisibleInternal(visible: Boolean) {
+    if (visible) {
+      if (pickerOverlayStates.isNotEmpty()) return
+      windows.values.forEach { session ->
+        pickerOverlayStates[session.id] =
+          OverlayPickerState(session.params.flags, session.root.alpha)
+        session.params.flags = session.params.flags or
+          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        session.root.alpha = min(session.root.alpha, 0.12f)
+        try {
+          windowManager.updateViewLayout(session.root, session.params)
+        } catch (error: Exception) {
+          Timber.w(error, "Unable to suspend floating window for system picker")
+        }
+      }
+    } else {
+      if (pickerOverlayStates.isEmpty()) return
+      windows.values.forEach { session ->
+        val saved = pickerOverlayStates[session.id] ?: return@forEach
+        session.params.flags = saved.flags
+        session.root.alpha = saved.alpha
+        try {
+          windowManager.updateViewLayout(session.root, session.params)
+        } catch (error: Exception) {
+          Timber.w(error, "Unable to restore floating window after system picker")
+        }
+      }
+      pickerOverlayStates.clear()
+    }
   }
 
   private fun buildNotification(): Notification {
@@ -985,6 +1027,7 @@ class FloatingBrowserService : Service() {
 
   private fun destroyWindow(session: FloatingWindow, stopWhenEmpty: Boolean = true) {
     windows.remove(session.id)
+    pickerOverlayStates.remove(session.id)
     try {
       windowManager.removeView(session.root)
     } catch (error: Exception) {
