@@ -560,6 +560,8 @@ class FloatingBrowserService : Service() {
     val jsUrl = org.json.JSONObject.quote(url)
     val jsName = org.json.JSONObject.quote(fileName)
     val jsMime = org.json.JSONObject.quote(mimeType ?: "application/octet-stream")
+    val jsUserAgent = org.json.JSONObject.quote(userAgent ?: "")
+    val jsContentDisposition = org.json.JSONObject.quote(contentDisposition ?: "")
 
     // Run the fetch inside the live page's renderer. This preserves the same authenticated
     // browser context that created the download (cookies/session/CORS/blob URL ownership).
@@ -595,17 +597,13 @@ class FloatingBrowserService : Service() {
             id,
             String(e),
             $jsUrl,
-            "USER_AGENT_PLACEHOLDER",
-            "CONTENT_DISPOSITION_PLACEHOLDER",
+            $jsUserAgent,
+            $jsContentDisposition,
             $jsMime
           );
         }
       })();
-      """.trimIndent()
-        .replace("USER_AGENT_PLACEHOLDER", "___UA___")
-        .replace("CONTENT_DISPOSITION_PLACEHOLDER", "___CD___")
-        .replace("___UA___", org.json.JSONObject.quote(userAgent ?: ""))
-        .replace("___CD___", org.json.JSONObject.quote(contentDisposition ?: "")),
+      """.trimIndent(),
       null
     )
   }
