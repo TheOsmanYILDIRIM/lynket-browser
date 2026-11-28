@@ -563,20 +563,127 @@ class FloatingBrowserService : Service() {
     val jsUserAgent = org.json.JSONObject.quote(userAgent ?: "")
     val jsContentDisposition = org.json.JSONObject.quote(contentDisposition ?: "")
 
-    // Run the fetch inside the live page's renderer. This preserves the same authenticated
-    // browser context that created the download (cookies/session/CORS/blob URL ownership).
-    // Data crosses the JS bridge in bounded chunks so large ChatGPT files do not hit a single
-    // Binder/bridge payload limit.
+    // ChatGPT's generated-file links are resolver endpoints, not always raw file bytes.
+    // Mirror the web client/scraper flow inside the already-authenticated page:
+    // 1) obtain the short-lived bearer token from /api/auth/session,
+    // 2) resolve interpreter/files endpoints to download_url,
+    // 3) follow same-origin estuary or signed CDN URLs,
+    // 4) fall back to the older download_from_sandbox/v2 route for sandbox outputs,
+    // 5) stream the final bytes to Android in bounded chunks.
     webView.evaluateJavascript(
       """
       (async function() {
         const id = $downloadId;
-        try {
-          const response = await fetch($jsUrl, { credentials: 'include' });
-          if (!response.ok && !String($jsUrl).startsWith('blob:') && !String($jsUrl).startsWith('data:')) {
-            throw new Error('HTTP ' + response.status);
+        const initialUrl = $jsUrl;
+        let bearer = null;
+
+        function isChatGptHost(url) {
+          try {
+            const host = new URL(url, location.href).hostname;
+            return host === location.hostname || host.endsWith('.openai.com');
+          } catch (_) {
+            return false;
           }
-          const blob = await response.blob();
+        }
+
+        function isResolverUrl(url) {
+          try {
+            const p = new URL(url, location.href).pathname;
+            return /\/backend-api\/conversation\/[^/]+\/interpreter\/download$/.test(p) ||
+              /\/backend-api\/conversation\/[^/]+\/download_from_sandbox\/v2$/.test(p) ||
+              /\/backend-api\/files\/download\/[^/]+$/.test(p) ||
+              /\/backend-api\/files\/[^/]+\/download$/.test(p) ||
+              /\/backend-api\/conversation\/[^/]+\/attachment\/[^/]+\/download$/.test(p);
+          } catch (_) {
+            return false;
+          }
+        }
+
+        function legacySandboxFallback(url) {
+          try {
+            const u = new URL(url, location.href);
+            const m = u.pathname.match(/^\/backend-api\/conversation\/([^/]+)\/interpreter\/download$/);
+            if (!m) return null;
+            const messageId = u.searchParams.get('message_id');
+            const sandboxPath = u.searchParams.get('sandbox_path');
+            if (!messageId || !sandboxPath) return null;
+            const q = new URLSearchParams({
+              message_id: messageId,
+              sandbox_path: sandboxPath
+            });
+            return '/backend-api/conversation/' + encodeURIComponent(m[1]) +
+              '/download_from_sandbox/v2?' + q.toString();
+          } catch (_) {
+            return null;
+          }
+        }
+
+        async function getBearer() {
+          if (bearer !== null) return bearer;
+          bearer = '';
+          try {
+            const r = await fetch('/api/auth/session', {
+              credentials: 'include',
+              headers: { 'Accept': 'application/json' }
+            });
+            if (r.ok) {
+              const data = await r.json();
+              bearer = data.accessToken || data.access_token || '';
+            }
+          } catch (_) {}
+          return bearer;
+        }
+
+        async function request(url) {
+          const resolved = new URL(url, location.href);
+          const headers = { 'Accept': '*/*' };
+          if (isChatGptHost(resolved.href)) {
+            const token = await getBearer();
+            if (token) headers['Authorization'] = 'Bearer ' + token;
+          }
+          return fetch(resolved.href, {
+            method: 'GET',
+            credentials: resolved.origin === location.origin ? 'include' : 'omit',
+            headers
+          });
+        }
+
+        async function resolveFile(url, depth, usedLegacy) {
+          if (depth > 6) throw new Error('Too many download redirects');
+
+          const response = await request(url);
+          if (!response.ok) {
+            const errorText = await response.text().catch(() => '');
+            if (!usedLegacy && response.status === 404) {
+              const fallback = legacySandboxFallback(url);
+              if (fallback) return resolveFile(fallback, depth + 1, true);
+            }
+            throw new Error(
+              'HTTP ' + response.status +
+              (errorText ? ' ' + errorText.slice(0, 180) : '')
+            );
+          }
+
+          if (isResolverUrl(url)) {
+            const text = await response.text();
+            let payload = null;
+            try { payload = JSON.parse(text); } catch (_) {}
+            if (payload) {
+              const next = payload.download_url || payload.downloadUrl ||
+                payload.signed_url || payload.url;
+              if (next) return resolveFile(next, depth + 1, usedLegacy);
+              const reason = payload.error_code || payload.detail ||
+                payload.error_message;
+              if (reason) throw new Error(String(reason));
+            }
+            throw new Error('Resolver returned no download URL');
+          }
+
+          return response.blob();
+        }
+
+        try {
+          const blob = await resolveFile(initialUrl, 0, false);
           const bytes = new Uint8Array(await blob.arrayBuffer());
           const chunkSize = 131072;
           LynketDownloadBridge.begin(id, $jsName, blob.type || $jsMime);
@@ -596,7 +703,7 @@ class FloatingBrowserService : Service() {
           LynketDownloadBridge.fail(
             id,
             String(e),
-            $jsUrl,
+            initialUrl,
             $jsUserAgent,
             $jsContentDisposition,
             $jsMime
